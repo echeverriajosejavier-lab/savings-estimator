@@ -1,0 +1,13 @@
+# Environment
+.env
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Claude settings
+.claude/
+
+# OS
+.DS_Store
+Thumbs.db
