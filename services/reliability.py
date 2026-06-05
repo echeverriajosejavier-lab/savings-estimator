@@ -3,16 +3,189 @@ from dataclasses import dataclass, field
 from enum import Enum
 import numpy as np
 from scipy import stats as sp_stats
+from scipy.optimize import brentq
+
+_MONTH_ABBR = ["Ene", "Feb", "Mar", "Abr", "May", "Jun",
+               "Jul", "Ago", "Sep", "Oct", "Nov", "Dic"]
 
 PARAMETRIC_THRESHOLD = 24
 CI_LEVEL = 0.95
+
+
+# ── Distribución mezcla Gaussiana ─────────────────────────────────────────────
+
+class FrozenGaussianMixture:
+    """Mezcla de k Gaussianas con interfaz compatible con frozen de scipy.
+
+    Implementa .pdf(), .cdf(), .ppf(), .std() y .logpdf() para integrarse
+    sin cambios en ReliabilityReport y en el loop de candidatos.
+    """
+
+    def __init__(self, weights: np.ndarray, means: np.ndarray, stds: np.ndarray):
+        self._w  = np.asarray(weights, dtype=float)
+        self._mu = np.asarray(means,   dtype=float)
+        self._s  = np.asarray(stds,    dtype=float)
+        self._components = [sp_stats.norm(loc=m, scale=s)
+                            for m, s in zip(self._mu, self._s)]
+
+    def pdf(self, x):
+        x = np.asarray(x, dtype=float)
+        return sum(w * c.pdf(x) for w, c in zip(self._w, self._components))
+
+    def logpdf(self, x):
+        return np.log(np.maximum(self.pdf(x), 1e-300))
+
+    def cdf(self, x):
+        x = np.asarray(x, dtype=float)
+        return sum(w * c.cdf(x) for w, c in zip(self._w, self._components))
+
+    def ppf(self, q: float) -> float:
+        """Inversión numérica de la CDF via bisección."""
+        lo = float(min(c.ppf(1e-7) for c in self._components))
+        hi = float(max(c.ppf(1 - 1e-7) for c in self._components))
+        return float(brentq(lambda x: self.cdf(x) - q, lo, hi, xtol=0.1))
+
+    def std(self) -> float:
+        """Desviación estándar exacta de la mezcla: sqrt(E[X²] - E[X]²)."""
+        mu  = float(np.dot(self._w, self._mu))
+        ex2 = float(np.dot(self._w, self._s ** 2 + self._mu ** 2))
+        return float(np.sqrt(max(ex2 - mu ** 2, 0.0)))
+
+
+def _em_gmm(arr: np.ndarray, k: int, n_init: int = 6, max_iter: int = 200,
+            tol: float = 1e-5) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """EM para mezcla de k Gaussianas. Devuelve (weights, means, stds, loglik).
+
+    Corre n_init inicializaciones aleatorias y retorna la de mayor verosimilitud.
+    """
+    rng  = np.random.default_rng(0)
+    n    = len(arr)
+    best_ll  = -np.inf
+    best_out = None
+
+    for _ in range(n_init):
+        # Inicializar: k centros tomados al azar de los datos
+        mu  = arr[rng.choice(n, k, replace=False)].copy().astype(float)
+        sig = np.full(k, arr.std(ddof=1))
+        w   = np.ones(k) / k
+        ll_prev = -np.inf
+
+        for _ in range(max_iter):
+            # E-step: responsabilidades (k × n)
+            pdfs = np.array([w[j] * sp_stats.norm.pdf(arr, mu[j], sig[j])
+                             for j in range(k)])
+            total = pdfs.sum(axis=0) + 1e-300
+            resp  = pdfs / total                  # shape (k, n)
+            ll    = float(np.log(total).sum())
+
+            if abs(ll - ll_prev) < tol:
+                break
+            ll_prev = ll
+
+            # M-step
+            n_k = resp.sum(axis=1) + 1e-10        # (k,)
+            w   = n_k / n
+            mu  = (resp * arr).sum(axis=1) / n_k
+            sig = np.sqrt((resp * (arr - mu[:, None]) ** 2).sum(axis=1) / n_k)
+            sig = np.maximum(sig, arr.std(ddof=1) * 0.01)  # evitar colapso
+
+        if ll > best_ll:
+            best_ll  = ll
+            best_out = (w.copy(), mu.copy(), sig.copy())
+
+    return (*best_out, best_ll)
+
+
+class GaussianMixtureAdapter:
+    """Adapta el EM de mezcla Gaussiana a la interfaz usada en _CANDIDATES.
+
+    Expone .fit(arr), .logpdf(arr, *params) y .__call__(*params) para que
+    ReliabilityService._fit_distribution lo trate igual que sp_stats.norm, etc.
+
+    El vector de params tiene la forma (w1,...,wk, mu1,...,muk, s1,...,sk).
+    """
+
+    def __init__(self, k: int):
+        self.k = k
+
+    def fit(self, arr: np.ndarray) -> tuple:
+        w, mu, sig, _ = _em_gmm(arr, self.k)
+        return (*w, *mu, *sig)
+
+    def logpdf(self, arr: np.ndarray, *params) -> np.ndarray:
+        return self._frozen(*params).logpdf(arr)
+
+    def __call__(self, *params) -> FrozenGaussianMixture:
+        return self._frozen(*params)
+
+    def _frozen(self, *params) -> FrozenGaussianMixture:
+        k = self.k
+        w   = np.array(params[:k])
+        mu  = np.array(params[k:2 * k])
+        sig = np.array(params[2 * k:])
+        return FrozenGaussianMixture(w, mu, sig)
+
 
 _CANDIDATES = [
     ("normal",      sp_stats.norm),
     ("t-student",   sp_stats.t),
     ("skew-normal", sp_stats.skewnorm),
     ("gamma",       sp_stats.gamma),
+    ("gmm-2",       GaussianMixtureAdapter(2)),
+    ("gmm-3",       GaussianMixtureAdapter(3)),
 ]
+
+
+# ── KDE no paramétrico ────────────────────────────────────────────────────────
+
+class FrozenKDE:
+    """Distribución no paramétrica via Kernel Density Estimation.
+
+    Ajusta una curva suave directamente al histograma colocando un kernel
+    Gaussiano sobre cada dato y sumándolos — sin asumir ninguna forma
+    paramétrica. Usa la regla de Scott para el bandwidth.
+
+    Interfaz compatible con frozen de scipy: .pdf(), .cdf(), .ppf(), .std().
+    """
+
+    def __init__(self, arr: np.ndarray):
+        self._kde = sp_stats.gaussian_kde(arr, bw_method="scott")
+        self.bw   = float(self._kde.factor)   # bandwidth (parametro efectivo)
+
+        # Grid denso para interpolacion rapida de CDF y momentos
+        s  = float(arr.std())
+        lo = float(arr.min()) - 4 * s
+        hi = float(arr.max()) + 4 * s
+        self._grid = np.linspace(lo, hi, 512)
+
+        # CDF exacta via integracion analitica del kernel Gaussiano
+        self._cdf_vals = np.array([
+            self._kde.integrate_box_1d(-np.inf, x) for x in self._grid
+        ])
+        self._cdf_vals = np.clip(self._cdf_vals, 0.0, 1.0)
+
+        # std: calculado numericamente sobre el grid (incluye el suavizado del kernel)
+        pdf_g     = self._kde(self._grid)
+        dx        = self._grid[1] - self._grid[0]
+        _trap     = np.trapezoid if hasattr(np, "trapezoid") else np.trapz
+        mu        = float(_trap(self._grid * pdf_g, dx=dx))
+        ex2       = float(_trap(self._grid ** 2 * pdf_g, dx=dx))
+        self._std = float(np.sqrt(max(ex2 - mu ** 2, 0.0)))
+
+    def pdf(self, x) -> np.ndarray:
+        return self._kde(np.asarray(x, dtype=float))
+
+    def logpdf(self, x) -> np.ndarray:
+        return np.log(np.maximum(self.pdf(x), 1e-300))
+
+    def cdf(self, x: float) -> float:
+        return float(np.interp(float(x), self._grid, self._cdf_vals))
+
+    def ppf(self, q: float) -> float:
+        return float(np.interp(float(q), self._cdf_vals, self._grid))
+
+    def std(self) -> float:
+        return self._std
 
 
 class ModelLevel(str, Enum):
@@ -314,7 +487,7 @@ class ReliabilityService:
             aic    = 2 * 2 - 2 * loglik
             return DistributionFit("normal", (mean, std_dev), aic, frozen)
 
-        # Modo empirico: prueba candidatos y elige el de menor AIC
+        # Modo empirico: prueba candidatos parametricos y elige el de menor AIC
         best: DistributionFit | None = None
         for name, dist in _CANDIDATES:
             try:
@@ -326,4 +499,108 @@ class ReliabilityService:
                     best = DistributionFit(name, params, aic, dist(*params))
             except Exception:
                 continue
+
+        # Candidato no parametrico: KDE (k=1, el bandwidth es el unico parametro libre)
+        try:
+            kde_frozen = FrozenKDE(self._arr)
+            kde_loglik = float(np.sum(kde_frozen.logpdf(self._arr)))
+            kde_aic    = 2 * 1 - 2 * kde_loglik
+            if best is None or kde_aic < best.aic:
+                best = DistributionFit("kde", (kde_frozen.bw,), kde_aic, kde_frozen)
+        except Exception:
+            pass
+
         return best
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Evolución histórica de σ_pred
+# ──────────────────────────────────────────────────────────────────────────────
+
+@dataclass
+class SigmaPredPoint:
+    label:          str          # "Ene 2024"
+    n:              int          # meses usados en el cálculo
+    sigma_pred:     float | None # None cuando n < 2
+    classification: str          # "insuficiente" | "en desarrollo" | "confiable"
+
+    @property
+    def status_tag(self) -> str:
+        if self.classification == "insuficiente":
+            return "(insuficiente)"
+        if self.classification == "en desarrollo":
+            return "⚠️  en desarrollo"
+        return "✅ confiable"
+
+
+def _classify_n(n: int) -> str:
+    if n < 6:
+        return "insuficiente"
+    if n < 24:
+        return "en desarrollo"
+    return "confiable"
+
+
+def sigma_pred_history(
+    savings_series: list[float],
+    month_labels: list[tuple[int, int]] | None = None,
+) -> list[SigmaPredPoint]:
+    """Evolución histórica de σ_pred: recalcula mes a mes con datos acumulados.
+
+    Para cada posición i en savings_series, ajusta el modelo de confiabilidad
+    usando únicamente los datos savings_series[0:i+1] y extrae el effective_scale
+    (desvío estándar de la distribución ajustada).
+
+    Args:
+        savings_series: Serie completa de ahorros, de más antiguo a más reciente.
+        month_labels:   Lista de (year, month) para etiquetar cada punto.
+                        Si es None se usan etiquetas genéricas "Mes 1", "Mes 2", ...
+
+    Returns:
+        Lista de SigmaPredPoint en orden cronológico, uno por mes.
+    """
+    points: list[SigmaPredPoint] = []
+
+    for i, _ in enumerate(savings_series):
+        n      = i + 1
+        subset = savings_series[:n]
+
+        if month_labels and i < len(month_labels):
+            year, month = month_labels[i]
+            label = f"{_MONTH_ABBR[month - 1]} {year}"
+        else:
+            label = f"Mes {n}"
+
+        sigma: float | None = None
+        if n >= 2:
+            try:
+                sigma = ReliabilityService(subset).compute().effective_scale
+            except Exception:
+                pass
+
+        points.append(SigmaPredPoint(
+            label=label,
+            n=n,
+            sigma_pred=sigma,
+            classification=_classify_n(n),
+        ))
+
+    return points
+
+
+def print_sigma_history(points: list[SigmaPredPoint]) -> None:
+    """Imprime la tabla de evolución histórica de σ_pred."""
+    W_MES = 12
+    W_N   = 4
+    W_SIG = 13
+    sep   = "─" * (W_MES + W_N + W_SIG + 8)
+
+    print()
+    print(f"{'Mes':<{W_MES}}  {'n':>{W_N}}  {'σ_pred':>{W_SIG}}")
+    print(sep)
+    for pt in points:
+        if pt.sigma_pred is not None:
+            sig = f"$ {pt.sigma_pred:>10,.0f}"
+        else:
+            sig = f"{'—':>{W_SIG}}"
+        print(f"{pt.label:<{W_MES}}  {pt.n:>{W_N}}  {sig}  {pt.status_tag}")

@@ -1,4 +1,4 @@
-"""Saldo acumulado y metas de ahorro."""
+"""Saldo acumulado, metas de ahorro y estado de deudas."""
 from dataclasses import dataclass
 from datetime import datetime, date
 import numpy as np
@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from db.models.balance import SavingsBalance, SavingsGoal
 from services.savings import SavingsService, MonthlySavings
+from services.debt import DebtService
 
 
 @dataclass
@@ -136,6 +137,23 @@ class BalanceService:
             accumulated=summary.total,
             avg_monthly=avg_monthly,
         )
+
+    # ------------------------------------------------------------------
+    # Deudas
+    # ------------------------------------------------------------------
+
+    def print_debts_report(self) -> None:
+        svc = DebtService(self._session)
+        statuses = svc.all_statuses()
+        if not statuses:
+            print("Sin deudas activas registradas.")
+            return
+        print("=" * 48)
+        print("  ESTADO DE DEUDAS")
+        print("=" * 48)
+        for st in statuses:
+            st.print_report()
+            print()
 
     # ------------------------------------------------------------------
     # Interno

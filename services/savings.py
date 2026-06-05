@@ -15,6 +15,8 @@ class MonthlySavings:
     fixed_expenses: Decimal
     additional_expenses: Decimal
     total_expenses: Decimal
+    debt_payments: Decimal
+    credit_card: Decimal
     savings: Decimal
 
     @property
@@ -36,7 +38,8 @@ class SavingsService:
     _QUERY = """
         SELECT year, month, periodo,
                total_ingresos, gastos_fijos,
-               gastos_adicionales, total_gastos, ahorro
+               gastos_adicionales, total_gastos,
+               total_deudas, total_tarjeta, ahorro
         FROM monthly_summary
     """
 
@@ -118,5 +121,7 @@ class SavingsService:
             fixed_expenses=row.gastos_fijos,
             additional_expenses=row.gastos_adicionales,
             total_expenses=row.total_gastos,
+            debt_payments=row.total_deudas,
+            credit_card=row.total_tarjeta,
             savings=row.ahorro,
         )

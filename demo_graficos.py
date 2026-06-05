@@ -10,12 +10,18 @@ from matplotlib.ticker import FuncFormatter
 
 from services.reliability import ReliabilityService
 from services.projection  import ProjectionService
+from services.phases      import detect_phases
 
-# ── Datos de prueba (semilla fija para reproducibilidad) ───────────────
+# ── Datos de prueba: 3 fases de 12 meses (semilla fija) ───────────────
 np.random.seed(7)
 
-SERIES = sp.norm.rvs(loc=60_000, scale=7_000, size=32).tolist()
-START_YEAR, START_MONTH = 2022, 6
+PHASE_SIZE = 12
+_phase1 = sp.norm.rvs(loc=60_000, scale=40_000, size=PHASE_SIZE)  # alta variabilidad
+_phase2 = sp.norm.rvs(loc=60_000, scale=7_000,  size=PHASE_SIZE)  # baja variabilidad
+_phase3 = sp.norm.rvs(loc=60_000, scale=40_000, size=PHASE_SIZE)  # alta variabilidad de nuevo
+SERIES = np.concatenate([_phase1, _phase2, _phase3]).tolist()
+
+START_YEAR, START_MONTH = 2022, 1
 HORIZON = 6
 
 MESES = ["Ene","Feb","Mar","Abr","May","Jun",
@@ -43,13 +49,6 @@ report  = svc_rel.compute()
 svc_proj = ProjectionService(SERIES, START_YEAR, START_MONTH)
 result   = svc_proj.project(HORIZON)
 
-# ── Figura: 2x2 grid ──────────────────────────────────────────────────
-fig, axes = plt.subplots(2, 2, figsize=(16, 12))
-fig.suptitle("Estimador de ahorro — validacion visual", fontsize=14, fontweight="bold", y=1.01)
-fig.subplots_adjust(hspace=0.50, wspace=0.30)
-# Aplanar para indexar igual que antes: axes[0]=hist, axes[1]=proj, axes[2]=dist, axes[3]=diag
-axes = axes.flatten()
-
 COLOR_POS   = "#2ecc71"   # verde
 COLOR_NEG   = "#e74c3c"   # rojo
 COLOR_HIST  = "#3498db"   # azul historico
@@ -60,7 +59,7 @@ COLOR_P50   = "#6c3483"   # violeta oscuro para P50
 # ══════════════════════════════════════════════════════════════════════
 # GRAFICO 1 — Resumen historico
 # ══════════════════════════════════════════════════════════════════════
-ax1 = axes[0]
+fig, ax1 = plt.subplots(figsize=(14, 6))
 n   = len(SERIES)
 xs  = np.arange(n)
 labels_hist = [mes_label(*month_offset(START_YEAR, START_MONTH, i)) for i in range(n)]
@@ -91,10 +90,13 @@ ax1.legend(handles=[patch_pos, patch_neg,
            mpatches.Patch(color="#e67e22", alpha=0.2, label=f"IC 95%")],
            fontsize=8, loc="upper left")
 
+plt.tight_layout()
+plt.show()
+
 # ══════════════════════════════════════════════════════════════════════
 # GRAFICO 2 — Proyeccion: descomposicion de la incertidumbre
 # ══════════════════════════════════════════════════════════════════════
-ax2 = axes[1]
+fig, ax2 = plt.subplots(figsize=(14, 6))
 
 proj_pts   = result.projected
 q_trend    = result.quality
@@ -154,16 +156,25 @@ ax2.axhline(0, color="black", linewidth=0.7, zorder=2)
 ax2.set_xticks(xs_proj)
 ax2.set_xticklabels(labels_proj, fontsize=8, rotation=45, ha="right")
 ax2.yaxis.set_major_formatter(fmt_ars)
+ax2.yaxis.set_major_locator(plt.MaxNLocator(5))
 ax2.set_title("Proyeccion — volatilidad vs. escasez de datos", fontsize=11, pad=8)
 ax2.set_ylabel("Ahorro proyectado (ARS)")
 ax2.legend(fontsize=7.5, loc="lower left")
 ax2.grid(axis="y", alpha=0.3, zorder=0)
 ax2.spines[["top","right"]].set_visible(False)
 
+band_lo = float(np.min(trend_proj - sigma_total))
+band_hi = float(np.max(trend_proj + sigma_total))
+pad     = (band_hi - band_lo) * 0.12
+ax2.set_ylim(band_lo - pad, band_hi + pad)
+
+plt.tight_layout()
+plt.show()
+
 # ══════════════════════════════════════════════════════════════════════
 # GRAFICO 3 — Distribucion de probabilidad
 # ══════════════════════════════════════════════════════════════════════
-ax3 = axes[2]
+fig, ax3 = plt.subplots(figsize=(14, 6))
 
 fit    = report._fit.frozen
 mu     = report.mean
@@ -197,6 +208,17 @@ ax3.axvline(target_2, color="#3498db", linewidth=1.5, linestyle="--", zorder=5)
 ax3.axvline(lo2,      color="#3498db", linewidth=0.8, linestyle=":",  zorder=5)
 ax3.axvline(hi2,      color="#3498db", linewidth=0.8, linestyle=":",  zorder=5)
 
+# P90 — valor garantizado con 90% de probabilidad: P(ahorro >= v90) = 0.90
+v90        = float(fit.ppf(0.10))   # percentil 10 de la dist. = cola izquierda del 10%
+COLOR_P90  = "#8e44ad"
+mask_p90   = xs_curve <= v90
+ax3.fill_between(xs_curve, ys_curve, where=mask_p90,
+                 alpha=0.55, color=COLOR_P90, zorder=3,
+                 label=f"90% prob. ahorrar al menos ${v90/1_000:.0f}k")
+ax3.axvline(v90, color=COLOR_P90, linewidth=1.8, linestyle="--", zorder=5)
+ax3.annotate(f"${v90/1_000:.0f}k\n(P90)", xy=(v90, 0), xytext=(0, -22),
+             textcoords="offset points", ha="center", fontsize=7.5, color=COLOR_P90)
+
 # Referencia en x=0
 ax3.axvline(0, color="black", linewidth=0.8, zorder=2)
 
@@ -220,10 +242,13 @@ model_txt = f"Modelo: {report.distribution_name}  |  n={report.n_months}  |  σ 
 ax3.text(0.01, 0.97, model_txt, transform=ax3.transAxes,
          fontsize=7.5, color="gray", va="top")
 
+plt.tight_layout()
+plt.show()
+
 # ══════════════════════════════════════════════════════════════════════
 # GRAFICO 4 — Diagnostico de incertidumbre: volatilidad vs datos
 # ══════════════════════════════════════════════════════════════════════
-ax4 = axes[3]
+fig, ax4 = plt.subplots(figsize=(14, 6))
 
 q           = result.quality
 proj_pts    = result.projected
@@ -286,6 +311,108 @@ ax4.text(0.97, 0.97,
          va="top", ha="right",
          bbox=dict(boxstyle="round,pad=0.5", facecolor=diag_color, alpha=0.12, edgecolor=diag_color))
 
-# ── Mostrar ────────────────────────────────────────────────────────────
 plt.tight_layout()
+plt.show()
+
+# ══════════════════════════════════════════════════════════════════════
+# GRAFICO 5 — σ_pred relativo al fin de cada fase (misma proyeccion)
+#
+# La tendencia es la ACTUAL (regresion sobre toda la serie).
+# Para cada fase se calcula sigma_res como std de los residuos de esa
+# fase respecto a esa tendencia comun. Asi el promedio de ahorro es
+# siempre el actual; solo cambia la dispersion segun la fase.
+# El factor geometrico usa n_current para que el horizonte sea identico.
+# ══════════════════════════════════════════════════════════════════════
+n_current = len(SERIES)
+
+phases = detect_phases(SERIES, min_phase=6, max_phases=5)
+
+# Regresion actual (referencia fija de tendencia y factor geometrico)
+_arr    = np.array(SERIES, dtype=float)
+_x_full = np.arange(n_current, dtype=float)
+_slope_cur, _intercept_cur, *_ = sp.linregress(_x_full, _arr)
+_x_bar_cur = float(_x_full.mean())
+_ss_x_cur  = float(np.sum((_x_full - _x_bar_cur) ** 2))
+
+def _sigma_pred_current_geo(sigma_res: float, k: int) -> float:
+    """σ_pred con factor geometrico actual y sigma_res inyectado."""
+    x_proj = n_current - 1 + k
+    factor = np.sqrt(1 + 1 / n_current + (x_proj - _x_bar_cur) ** 2 / _ss_x_cur)
+    return sigma_res * float(factor)
+
+# Colores: rojo para alta variabilidad, azul para baja
+_alta_colors = ["#e74c3c", "#e67e22", "#c0392b"]
+_baja_colors = ["#3498db", "#27ae60", "#8e44ad"]
+_alta_idx = _baja_idx = 0
+
+# Eje X: horizonte relativo (igual para todas las lineas)
+target_labels = [f"+{k}" for k in range(1, HORIZON + 1)]
+xs_target = np.arange(HORIZON)
+
+vantages = []
+for idx, ph in enumerate(phases):
+    if ph.n < 2:
+        continue
+
+    # sigma_res de la fase = std de sus residuos respecto a la tendencia actual
+    seg_x      = np.arange(ph.start_idx, ph.end_idx, dtype=float)
+    seg_y      = _arr[ph.start_idx:ph.end_idx]
+    seg_trend  = _intercept_cur + _slope_cur * seg_x
+    sigma_res  = float(np.std(seg_y - seg_trend, ddof=1))
+
+    if ph.label == "alta":
+        color = _alta_colors[_alta_idx % len(_alta_colors)]
+        _alta_idx += 1
+    else:
+        color = _baja_colors[_baja_idx % len(_baja_colors)]
+        _baja_idx += 1
+
+    sigmas_v = [_sigma_pred_current_geo(sigma_res, k) for k in range(1, HORIZON + 1)]
+    vantages.append({
+        "label":     f"Fase {idx + 1} — {ph.label} var.  (σ_res={ars(sigma_res, None)})",
+        "sigmas":    sigmas_v,
+        "color":     color,
+        "sigma_res": sigma_res,
+    })
+
+fig, ax5 = plt.subplots(figsize=(14, 6))
+
+# Líneas por vantage
+for vd in vantages:
+    ax5.plot(
+        xs_target, vd["sigmas"],
+        color=vd["color"], marker="o", linewidth=2.5,
+        markersize=7, zorder=4, label=vd["label"]
+    )
+    ax5.annotate(
+        ars(vd["sigmas"][0], None),
+        xy=(0, vd["sigmas"][0]),
+        xytext=(-10, 0), textcoords="offset points",
+        fontsize=8, color=vd["color"], ha="right", va="center"
+    )
+
+# Línea horizontal de σ_res por vantage (referencia de piso)
+for vd in vantages:
+    ax5.axhline(vd["sigma_res"], color=vd["color"], linewidth=0.8,
+                linestyle=":", alpha=0.5, zorder=2)
+
+ax5.set_xticks(xs_target)
+ax5.set_xticklabels(target_labels, fontsize=9)
+ax5.yaxis.set_major_formatter(fmt_ars)
+ax5.yaxis.set_major_locator(plt.MaxNLocator(5))
+ax5.set_title(
+    "σ_pred comparado al fin de cada fase — misma proyección relativa (k=1..HORIZON)",
+    fontsize=11, pad=8
+)
+ax5.set_xlabel("Meses hacia adelante desde el fin de la fase")
+ax5.set_ylabel("σ_pred (ARS)")
+ax5.legend(fontsize=8, loc="upper right")
+ax5.grid(axis="y", alpha=0.3, zorder=0)
+ax5.spines[["top", "right"]].set_visible(False)
+
+all_sigmas = [s for vd in vantages for s in vd["sigmas"]]
+ax5.set_ylim(min(all_sigmas) * 0.85, max(all_sigmas) * 1.18)
+ax5.set_xlim(-0.3, HORIZON - 0.7)
+
+# ── Mostrar ────────────────────────────────────────────────────────────
 plt.show()
